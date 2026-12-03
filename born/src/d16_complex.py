@@ -1796,6 +1796,109 @@ if _HAS_TORCH:
 
             return strength.masked_fill(undefined, float("nan"))
 
+        def born_log_probabilities(
+            self, temperature: float = 1.0, allowed: Optional[torch.Tensor] = None, *,
+            eps: Union[float, torch.Tensor, str] = 0.0, rel: float = 0.25,
+        ) -> torch.Tensor:
+            """Log normalized |z|^(2/T). Absent mass is -inf; an allowed Undefined invalidates its row."""
+            if not 0.0 < temperature < math.inf:
+                raise ValueError("Born temperature must be positive and finite")
+            dtype = torch.float64 if self.dtype == torch.float64 else torch.float32
+            x, y = self.x.to(dtype), self.y.to(dtype)
+            if x.shape[-1] == 0:
+                return x
+            undefined = self.is_nan()
+            active = ~undefined
+            if allowed is not None:
+                active = active & allowed
+                undefined = undefined & allowed
+
+            # In a valid wedge x is the larger coordinate. Avoid squaring either
+            # coordinate before scaling, even for amplitudes many decades apart.
+            positive = active & (x > 0)
+            safe_x = x.masked_fill(~positive, 1)
+            ratio = y.masked_fill(~positive, 0) / safe_x
+            log_power = (2 * safe_x.log() + torch.log1p(ratio.square())).masked_fill(~positive, -torch.inf)
+
+            if isinstance(eps, str):
+                if eps != "auto":
+                    raise ValueError(f"Unknown Born threshold mode: {eps!r}")
+                if rel > 0:
+                    with torch.no_grad():
+                        count = active.sum(-1, keepdim=True).clamp_min(1)
+                        log_cut = torch.logsumexp(log_power, -1, keepdim=True) - count.to(dtype).log() + 2 * math.log(rel)
+                    log_power = log_power.masked_fill(log_power <= log_cut, -torch.inf)
+            elif isinstance(eps, torch.Tensor) or eps > 0:
+                cutoff = torch.as_tensor(eps, device=self.device, dtype=dtype).clamp_min(0)
+                log_power = log_power.masked_fill(log_power <= 2 * cutoff.log(), -torch.inf)
+
+            # A row with no mass must have a well-defined backward pass in masked attention.
+            peak = log_power.detach().amax(-1, keepdim=True)
+            shifted = (log_power - peak.masked_fill(~torch.isfinite(peak), 0)) / temperature
+            log_total = shifted.exp().sum(-1, keepdim=True).clamp_min(1).log()
+            return (shifted - log_total).masked_fill(undefined.any(-1, keepdim=True), torch.nan)
+
+        def wedge_born(
+            self, allowed: Optional[torch.Tensor] = None, *,
+            eps: Union[float, torch.Tensor, str] = 0.0, rel: float = 0.25,
+            zero_policy: str = "zero", temperature: float = 1.0,
+        ) -> "D16ComplexTensor":
+            """Born weights. A zero-mass attention row returns Indifferent by default."""
+            if zero_policy not in ("zero", "uniform"):
+                raise ValueError(f"Unknown zero policy: {zero_policy!r}")
+            log_p = self.born_log_probabilities(temperature, allowed, eps=eps, rel=rel)
+            undefined = log_p.isnan()
+            p = log_p.masked_fill(undefined, -torch.inf).exp()
+            if zero_policy == "uniform":
+                active = ~self.is_nan()
+                if allowed is not None:
+                    active = active & allowed
+                uniform = active.to(p.dtype) / active.sum(-1, keepdim=True).clamp_min(1)
+                p = torch.where(torch.isneginf(log_p).all(-1, keepdim=True), uniform, p)
+            return _real_magnitude(p.to(self.dtype), torch.zeros_like(undefined), undefined)
+
+        def born_argmax(
+            self, *, eps: Union[float, torch.Tensor, str] = 0.0, rel: float = 0.25,
+        ) -> torch.Tensor:
+            log_p = self.born_log_probabilities(eps=eps, rel=rel)
+            best, address = log_p.max(-1, keepdim=True)
+            if not bool(best.isfinite().all()):
+                raise ValueError("Token readout has undefined or zero total Born intensity")
+            return address
+
+        def born_sampling_probabilities(
+            self, temperature: float = 1.0, *, eps: Union[float, torch.Tensor, str] = 0.0, rel: float = 0.25,
+        ) -> "D16ComplexTensor":
+            """Token probabilities in at least float32. A categorical draw requires positive total mass."""
+            logits = self.to(torch.float32) if self.dtype in (torch.float16, torch.bfloat16) else self
+            p = logits.wedge_born(eps=eps, rel=rel, temperature=temperature)
+            if bool((p.is_nan().any(-1) | (p.x.sum(-1) == 0)).any()):
+                raise ValueError("Token readout has undefined or zero total Born intensity")
+            return p
+
+        def _born_target_nll(
+            self, targets: torch.Tensor, temperature: float, eps: Union[float, torch.Tensor, str], rel: float,
+        ) -> torch.Tensor:
+            log_p = self.born_log_probabilities(temperature, eps=eps, rel=rel)
+            valid = targets != -100
+            indices = targets.masked_fill(~valid, 0).unsqueeze(-1)
+            loss = -log_p.gather(-1, indices).squeeze(-1)
+            return loss.masked_fill(~valid, 0).sum() / valid.sum()
+
+        @torch.no_grad()
+        def born_sampling_nll(
+            self, targets: torch.Tensor, temperature: float = 1.0, *,
+            eps: Union[float, torch.Tensor, str] = 0.0, rel: float = 0.25,
+        ) -> torch.Tensor:
+            """Negative log Born probability. A target with zero intensity has infinite NLL."""
+            return self._born_target_nll(targets, temperature, eps, rel)
+
+        def born_cross_entropy(
+            self, targets: torch.Tensor, *, eps: Union[float, torch.Tensor, str] = 0.0, rel: float = 0.25,
+        ) -> "D16ComplexTensor":
+            """Exact Born target loss. Nonfinite losses have D16 state Undefined."""
+            return _from_real(self._born_target_nll(targets, 1.0, eps, rel))
+
         def wedge_softmax(
             self,
             allowed: Optional[torch.Tensor] = None,
@@ -1831,65 +1934,6 @@ if _HAS_TORCH:
             terms = shifted.exp()
             probabilities = (terms / terms.sum(dim=-1, keepdim=True).clamp_min(1.0)).to(self.dtype)
             return _real_magnitude(probabilities, torch.zeros_like(undefined), undefined.any(dim=-1, keepdim=True))
-
-        def wedge_born(
-            self,
-            allowed: Optional[torch.Tensor] = None,
-            *,
-            eps: Union[float, torch.Tensor, str] = 0.0,
-            rel: float = 0.25,
-            zero_policy: str = "zero",
-        ) -> "D16ComplexTensor":
-            """Normalize squared wedge radii over the last dimension.
-
-            eps is an optional amplitude cutoff (not a probability floor).
-            All-zero rows return Indifferent weights by default.  Uniform is
-            an explicit fallback over allowed, defined entries, not Born's rule.
-            Allowed undefined inputs invalidate their entire row, as in wedge_softmax.
-            """
-            if zero_policy not in ("zero", "uniform"):
-                raise ValueError(f"Unknown zero policy: {zero_policy!r}")
-            if self.shape[-1] == 0:
-                return self
-            dtype = torch.float32 if self.dtype in (torch.float16, torch.bfloat16) else self.dtype
-            undefined = self.is_nan()
-            active = ~undefined if allowed is None else (allowed & ~undefined)
-            if allowed is not None:
-                undefined = undefined & allowed
-
-            x = self.x.to(dtype).masked_fill(~active, 0.0)
-            y = self.y.to(dtype).masked_fill(~active, 0.0)
-            # Rescale before squaring: no overflow from large finite radii,
-            # no all-zero denominator from uniformly tiny nonzero radii.
-            scale = torch.maximum(x.abs(), y.abs()).amax(dim=-1, keepdim=True).detach()
-            scale = torch.where(scale > 0, scale, torch.ones_like(scale))
-            power = (x / scale).square() + (y / scale).square()
-
-            if isinstance(eps, str):
-                if eps != "auto":
-                    raise ValueError(f"Unknown wedge threshold mode: {eps!r}")
-                if rel > 0.0:
-                    count = active.sum(dim=-1, keepdim=True).clamp_min(1)
-                    cutoff_sq = (power.sum(dim=-1, keepdim=True) / count) * (rel * rel)
-                    power = torch.where(power > cutoff_sq, power, 0.0)
-            elif isinstance(eps, (int, float)):
-                if eps > 0.0:
-                    power = torch.where(power > (float(eps) / scale).square(), power, 0.0)
-            else:
-                cutoff_sq = (eps.to(device=self.device, dtype=dtype) / scale).square()
-                power = torch.where(power > cutoff_sq, power, 0.0)
-
-            total = power.sum(dim=-1, keepdim=True)
-            probabilities = power / torch.where(total > 0, total, torch.ones_like(total))
-            if zero_policy == "uniform":
-                count = active.sum(dim=-1, keepdim=True).clamp_min(1)
-                fallback = active.to(dtype) / count
-                probabilities = torch.where(total > 0, probabilities, fallback)
-            return _real_magnitude(
-                probabilities.to(self.dtype),
-                torch.zeros_like(undefined),
-                undefined.any(dim=-1, keepdim=True),
-            )
 
         def wedge_argmax(
             self,

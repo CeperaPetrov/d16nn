@@ -1,4 +1,4 @@
-"""Standalone Complex Qwen decoder with D16 wedge coordinates throughout the forward pass.
+"""Standalone Born-normalized complex decoder with D16 wedge coordinates throughout the forward pass.
 
 A hidden width of 896 represents 448 complex channels. The model accepts
 real-axis D16 token IDs of shape [batch, sequence]. Use encode_token_ids to
@@ -81,6 +81,7 @@ class D16QwenConfig:
     indiff_rel: float = 0.25
     mlp_activation: MLPActivation = "bilinear"
     collect_d16_stats: bool = False
+    normalization: Literal["born"] = "born"
 
     @property
     def complex_hidden_size(self) -> int:
@@ -378,7 +379,7 @@ class D16RotaryEmbedding(nn.Module):
 
 
 class D16QwenAttention(nn.Module):
-    """Grouped-query attention with a full D16 Hermitian inner product and wedge_softmax."""
+    """Grouped-query attention with a full D16 Hermitian inner product and Born attention weights."""
 
     def __init__(self, config: D16QwenConfig) -> None:
         super().__init__()
@@ -428,7 +429,7 @@ class D16QwenAttention(nn.Module):
         k_h = key.to(dtype).conjugate().map_tensors(lambda t: t.transpose(-1, -2).unsqueeze(2))
         scores = (q @ k_h) * (head_dim ** -0.5)
         allowed = None if attention_mask is None else attention_mask.unsqueeze(2)
-        weights = scores.wedge_softmax(allowed, eps=self.indiff_eps, rel=self.indiff_rel)
+        weights = scores.wedge_born(allowed, eps=self.indiff_eps, rel=self.indiff_rel)
 
         v = value.to(dtype).map_tensors(lambda t: t.unsqueeze(2))
         output = weights @ v
@@ -528,6 +529,8 @@ class D16QwenDecoderLayer(nn.Module):
 class D16QwenModel(nn.Module):
     def __init__(self, config: D16QwenConfig) -> None:
         super().__init__()
+        if config.normalization != "born":
+            raise ValueError("This decoder requires Born normalization")
         if config.num_attention_heads <= 0 or config.num_key_value_heads <= 0:
             raise ValueError("attention head counts must be positive")
         if config.hidden_size <= 0 or config.hidden_size % (2 * config.num_attention_heads):
@@ -648,10 +651,10 @@ class D16QwenForCausalLM(nn.Module):
             if targets.shape != input_ids.shape:
                 raise ValueError("Labels must have the same shape as the input token IDs")
             logits, targets = output.logits[..., :-1, :], targets[..., 1:]
-            eps, rel = self.config.indiff_eps, self.config.indiff_rel
-            output.loss = logits.wedge_cross_entropy(targets, eps=eps, rel=rel)
+            # Hidden-state cutoffs do not remove vocabulary targets from Born support.
+            output.loss = logits.born_cross_entropy(targets)
             if sampling_temperature is not None:
-                output.nll = logits.sampling_nll(targets, sampling_temperature, eps=eps, rel=rel)
+                output.nll = logits.born_sampling_nll(targets, sampling_temperature)
         return output
 
     @torch.no_grad()
@@ -679,14 +682,10 @@ class D16QwenForCausalLM(nn.Module):
                 hidden_states, past = self.model(inputs, past_key_values=past, use_cache=use_cache)
                 logits = self.lm_head(hidden_states[:, -1])
                 if do_sample:
-                    probabilities = logits.sampling_probabilities(
-                        temperature, eps=self.config.indiff_eps, rel=self.config.indiff_rel
-                    )
+                    probabilities = logits.born_sampling_probabilities(temperature)
                     addresses = torch.multinomial(probabilities.x, num_samples=1)
                 else:
-                    addresses = logits.wedge_argmax(
-                        eps=self.config.indiff_eps, rel=self.config.indiff_rel
-                    )
+                    addresses = logits.born_argmax()
                 generated = D16ComplexTensor.cat((generated, keys[addresses]), dim=-1)
                 if eos_token_id is not None and bool((addresses == eos_token_id).all()):
                     break

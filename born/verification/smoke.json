@@ -1,0 +1,106 @@
+{
+  "teacher": "060db6499f32faf8b98477b0a26969ef7d8b9987",
+  "torch": "2.14.1+cu126",
+  "device": "cpu",
+  "steps": [
+    {
+      "event": "step",
+      "time": "2026-12-03T22:00:38.928286+00:00",
+      "epoch": 1,
+      "step": 1,
+      "batch": 1,
+      "tokens": 7,
+      "seconds": 3.2026261999999406,
+      "lr": 0.0001,
+      "student_nll": 12.20626163482666,
+      "distillation_kl": 8.79078197479248,
+      "objective": 23.684694290161133,
+      "grad_norm": 214.5552215576172
+    },
+    {
+      "event": "step",
+      "time": "2026-12-03T22:00:56.411000+00:00",
+      "epoch": 1,
+      "step": 2,
+      "batch": 2,
+      "tokens": 7,
+      "seconds": 3.484907000000021,
+      "lr": 5.5e-05,
+      "student_nll": 12.754915237426758,
+      "distillation_kl": 8.784652709960938,
+      "objective": 23.946762084960938,
+      "grad_norm": 180.73963928222656
+    }
+  ],
+  "resumed_at_step": 1,
+  "changed_groups_after_resume": [
+    "model.embed_tokens.",
+    "model.layers.0.",
+    "model.layers.1.",
+    "model.norm."
+  ],
+  "initial_validation": {
+    "student_nll": 12.532551765441895,
+    "student_sampling_nll": 12.532551765441895,
+    "teacher_nll": 5.742439270019531,
+    "distillation_kl": 8.833681106567383,
+    "student_perplexity": 277215.8616005087,
+    "teacher_perplexity": 311.82410724872227,
+    "act_indiff_pct": 0.0,
+    "weight_indiff_pct": 0.0,
+    "layer_audit": {
+      "act_indiff_pct": [
+        0.0,
+        0.0
+      ],
+      "weight_indiff_pct": [
+        0.0,
+        0.0
+      ],
+      "weight_rms": [
+        0.10134,
+        0.10094
+      ],
+      "embed_weight_indiff_pct": 0.0,
+      "embed_weight_rms": 0.02829
+    },
+    "tokens": 7
+  },
+  "final_validation": {
+    "student_nll": 12.516106605529785,
+    "student_sampling_nll": 12.516106605529785,
+    "teacher_nll": 5.742439270019531,
+    "distillation_kl": 8.831955909729004,
+    "student_perplexity": 272694.2833669479,
+    "teacher_perplexity": 311.82410724872227,
+    "act_indiff_pct": 0.0,
+    "weight_indiff_pct": 0.0,
+    "layer_audit": {
+      "act_indiff_pct": [
+        0.0,
+        0.0
+      ],
+      "weight_indiff_pct": [
+        0.0,
+        0.0
+      ],
+      "weight_rms": [
+        0.10134,
+        0.10094
+      ],
+      "embed_weight_indiff_pct": 0.0,
+      "embed_weight_rms": 0.02825,
+      "rot_change_pct": [
+        0.07,
+        0.084
+      ],
+      "embed_rot_change_pct": 0.374
+    },
+    "tokens": 7
+  },
+  "generated_from_best": [
+    "greedy",
+    "sample"
+  ],
+  "normalization": "born"
+}

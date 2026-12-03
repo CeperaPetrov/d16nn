@@ -1,4 +1,4 @@
-"""Distill a frozen Qwen2.5 checkpoint (local or HuggingFace Hub) into a native D16 model trained from scratch."""
+"""Distill a frozen Qwen2.5 checkpoint (local or HuggingFace Hub) into a Born-normalized D16 student trained from scratch."""
 from __future__ import annotations
 
 import argparse
@@ -18,7 +18,7 @@ from torch.nn import functional as F
 from d16_adamw import D16AdamW
 from d16_complex import D16ComplexTensor
 from d16_parameter import D16Parameter
-from d16_qwen_model2 import (
+from d16_model import (
     D16Linear,
     D16QwenConfig,
     D16QwenForCausalLM,
@@ -168,72 +168,43 @@ def _scheduled_lr(
     return min_lr + 0.5 * (max_lr - min_lr) * (1.0 + math.cos(math.pi * progress))
 
 
-def distillation_kl(
-    student_logits: D16ComplexTensor,
-    teacher_logits: torch.Tensor,
-    temperature: float,
-    *,
-    top_k: int = 0,
+def _born_teacher_kl(
+    student_log_p: torch.Tensor, teacher_p: torch.Tensor, teacher_log_p: torch.Tensor,
 ) -> D16ComplexTensor:
-    """Mean token-level KL(teacher || student) aligned with D16 rotation-free wedge_strength.
+    # KL sums only over teacher support. Avoid 0 * inf at zero-probability entries.
+    supported = teacher_p > 0
+    delta = teacher_log_p.masked_fill(~supported, 0) - student_log_p.masked_fill(~supported, 0)
+    kl = (teacher_p * delta).sum(-1).mean().clamp_min(0)
+    return D16ComplexTensor.from_real(kl)
 
-    Uses the exact same rotation-free wedge strength (`sqrt(x^2 + y^2)`) as
-    `wedge_cross_entropy`, `sampling_probabilities`, and `generate()` (`wedge_argmax`),
-    keeping training and inference strictly consistent.
-    """
+
+def distillation_kl(
+    student_logits: D16ComplexTensor, teacher_logits: torch.Tensor, temperature: float, *, top_k: int = 0,
+) -> D16ComplexTensor:
+    """KL from the frozen teacher to the temperature-adjusted, full-vocabulary Born student."""
     if student_logits.shape != teacher_logits.shape or teacher_logits.ndim < 2 or not teacher_logits.numel():
         raise ValueError("Distillation requires nonempty, matching [..., vocabulary] logits")
-    if not 0.0 < temperature < float("inf"):
-        raise ValueError("Distillation temperature must be positive and finite")
-
-    calc_dtype = (
-        torch.float64
-        if torch.float64 in (student_logits.dtype, teacher_logits.dtype)
-        else torch.float32
-    )
-    student_scores = student_logits.wedge_strength(eps=0.0, rel=0.0).to(calc_dtype) / temperature
-    student_log_probs = F.log_softmax(student_scores, dim=-1)
-
-    vocab = teacher_logits.shape[-1]
-    if top_k > 0 and top_k < vocab:
-        with torch.no_grad():
-            t_vals, t_idx = (teacher_logits.to(calc_dtype) / temperature).topk(top_k, dim=-1)
-            t_log_probs = F.log_softmax(t_vals, dim=-1)
-            t_probs = t_log_probs.exp()
-            t_log_probs = t_log_probs.masked_fill(t_probs == 0, 0.0)
-            t_idx = t_idx.to(device=student_log_probs.device)
-            t_probs = t_probs.to(device=student_log_probs.device)
-            t_log_probs = t_log_probs.to(device=student_log_probs.device)
-        s_log_probs_k = student_log_probs.gather(-1, t_idx)
-        kl = (t_probs * (t_log_probs - s_log_probs_k)).sum(dim=-1).mean().clamp_min(0.0)
-    else:
-        with torch.no_grad():
-            t_log_probs = F.log_softmax(teacher_logits.to(calc_dtype) / temperature, dim=-1)
-            t_probs = t_log_probs.exp()
-            t_log_probs = t_log_probs.masked_fill(t_probs == 0, 0.0)
-            t_probs = t_probs.to(device=student_log_probs.device)
-            t_log_probs = t_log_probs.to(device=student_log_probs.device)
-        kl = (t_probs * (t_log_probs - student_log_probs)).sum(dim=-1).mean().clamp_min(0.0)
-
-    undefined = student_logits.is_nan().any() | torch.isnan(kl)
-    return D16ComplexTensor.from_real(kl.masked_fill(undefined, float("nan")))
+    log_p = student_logits.born_log_probabilities(temperature)
+    dtype = torch.promote_types(log_p.dtype, teacher_logits.dtype)
+    with torch.no_grad():
+        scores = teacher_logits.to(dtype) / temperature
+        indices = None
+        if 0 < top_k < scores.shape[-1]:
+            scores, indices = scores.topk(top_k, dim=-1)
+        log_q = F.log_softmax(scores, dim=-1).to(log_p.device)
+        q = log_q.exp()
+    if indices is not None:
+        log_p = log_p.gather(-1, indices.to(log_p.device))
+    return _born_teacher_kl(log_p, q, log_q)
 
 
 def _distillation_kl_from_topk(
-    student_logits: D16ComplexTensor,
-    top_indices: torch.Tensor,
-    top_probs: torch.Tensor,
-    top_log_probs: torch.Tensor,
-    temperature: float,
+    student_logits: D16ComplexTensor, top_indices: torch.Tensor, top_probs: torch.Tensor,
+    top_log_probs: torch.Tensor, temperature: float,
 ) -> D16ComplexTensor:
-    """Memory-efficient KL using pre-extracted teacher Top-K probabilities."""
-    calc_dtype = torch.float64 if student_logits.dtype == torch.float64 else torch.float32
-    student_scores = student_logits.wedge_strength(eps=0.0, rel=0.0).to(calc_dtype) / temperature
-    student_log_probs = F.log_softmax(student_scores, dim=-1)
-    s_log_probs_k = student_log_probs.gather(-1, top_indices)
-    kl = (top_probs.to(calc_dtype) * (top_log_probs.to(calc_dtype) - s_log_probs_k)).sum(dim=-1).mean().clamp_min(0.0)
-    undefined = student_logits.is_nan().any() | torch.isnan(kl)
-    return D16ComplexTensor.from_real(kl.masked_fill(undefined, float("nan")))
+    """Use compact teacher targets and keep the student's full vocabulary denominator."""
+    log_p = student_logits.born_log_probabilities(temperature)
+    return _born_teacher_kl(log_p.gather(-1, top_indices), top_probs, top_log_probs)
 
 
 def parse_args() -> argparse.Namespace:
@@ -267,7 +238,7 @@ def parse_args() -> argparse.Namespace:
         default="bilinear",
         help="D16QwenMLP activation mode (default: bilinear for training from scratch)",
     )
-    parser.add_argument("--indiff-eps", type=_parse_indiff_threshold, default=0.0, help="Model activation 0xFFFF cutoff ('auto' or float)")
+    parser.add_argument("--indiff-eps", type=_parse_indiff_threshold, default=0.0, help="Hidden activations and attention cutoff; vocabulary readout uses raw intensities ('auto' or float)")
     parser.add_argument("--indiff-rel", type=float, default=0.25, help="Relative threshold when indiff-eps='auto'")
     parser.add_argument("--optimizer-indiff-eps", type=_parse_indiff_threshold, default=0.0, help="D16AdamW weight 0xFFFF cutoff ('auto' or float)")
     parser.add_argument("--optimizer-indiff-rel", type=float, default=0.25, help="Relative threshold for D16AdamW when optimizer-indiff-eps='auto'")
@@ -469,7 +440,7 @@ def batch_losses(
     sampling_nll = None
     if compute_teacher_nll:
         with torch.no_grad():
-            sampling_nll = float(logits.sampling_nll(ids_student[:, 1:], 1.0, eps=0.0, rel=0.0).item())
+            sampling_nll = float(logits.born_sampling_nll(ids_student[:, 1:], 1.0, eps=0.0, rel=0.0).item())
     return ce, kl, teacher_nll, sampling_nll
 
 def _iter_2d_d16_params(module: torch.nn.Module) -> list[D16Parameter]:
@@ -596,6 +567,8 @@ def evaluate(
             n_tok = int(block.shape[0] * (block.shape[1] - 1))
             ce_val = float(ce.x.masked_fill(ce.is_nan(), float("nan")).item())
             kl_val = float(kl.x.masked_fill(kl.is_nan(), float("nan")).item())
+            if not all(math.isfinite(v) for v in (ce_val, kl_val, sampling_nll)):
+                raise FloatingPointError("Nonfinite Born validation loss: check zero target intensity or undefined logits")
             totals["student_nll"] += ce_val * n_tok
             totals["student_sampling_nll"] += float(sampling_nll) * n_tok
             totals["teacher_nll"] += float(teacher_nll) * n_tok
@@ -661,7 +634,7 @@ def _update_accumulated(
         objective = ce_scale * ce.x.float() + kd_scale * kl.x.float()
         vals = [float(ce.x.item()), float(kl.x.item()), float(objective.item())]
         if bool(ce.is_nan()) or bool(kl.is_nan()) or not all(math.isfinite(v) for v in vals):
-            raise RuntimeError(f"Undefined loss during distillation step: ce={vals[0]}, kl={vals[1]}, obj={vals[2]}")
+            raise FloatingPointError("Nonfinite Born training loss: check zero intensity on target/teacher support or undefined logits")
 
         (objective * weight).backward()
         ce_acc += vals[0] * weight
