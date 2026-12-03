@@ -234,7 +234,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--intermediate-size", type=int, help="MLP width; defaults to teacher intermediate_size")
     parser.add_argument(
         "--mlp-activation",
-        choices=("bilinear", "gate", "sigmoid", "sum", "rel"),
+        choices=("bilinear", "gate", "sum", "rel"),
         default="bilinear",
         help="D16QwenMLP activation mode (default: bilinear for training from scratch)",
     )

@@ -27,7 +27,7 @@ from d16_parameter import D16Parameter
 
 IndiffThreshold = float | Literal["auto"]
 MLPActivation = Union[
-    Literal["sigmoid", "bilinear", "gate", "sum", "rel"],
+    Literal["bilinear", "gate", "sum", "rel"],
     Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
 ]
 
@@ -82,6 +82,10 @@ class D16QwenConfig:
     mlp_activation: MLPActivation = "bilinear"
     collect_d16_stats: bool = False
     normalization: Literal["born"] = "born"
+
+    def __post_init__(self) -> None:
+        if not callable(self.mlp_activation) and self.mlp_activation not in ("bilinear", "gate", "sum", "rel"):
+            raise ValueError(f"Unknown D16 MLP activation: {self.mlp_activation!r}")
 
     @property
     def complex_hidden_size(self) -> int:
@@ -440,11 +444,7 @@ class D16QwenAttention(nn.Module):
 
 
 class D16QwenMLP(nn.Module):
-    """Wedge-native D16 MLP supporting:
-    - Variant 1 ('sigmoid'): z.activate('sigmoid')  [executes z * z.sigmoid()]
-    - Variant 2 (default, 'bilinear'): z * g  with up_proj and gate_proj
-    - Variant 3 ('sum', 'rel', or callable): z.activate(mode) directly over wedge coordinates (x, y)
-    """
+    """Two projections for bilinear and radial gate; one for sum, rel or a callable."""
 
     def __init__(self, config: D16QwenConfig) -> None:
         super().__init__()
@@ -491,7 +491,7 @@ class D16QwenMLP(nn.Module):
             if self.gate_proj is None:
                 raise RuntimeError("gate_proj is not initialized for bilinear MLP mode")
             g = self.gate_proj(hidden_states, eps=self.indiff_eps, rel=self.indiff_rel).to(dtype)
-            activated = (z * g.sigmoid()) if self.mlp_activation == "gate" else (z * g)
+            activated = (z * g.radial_squash()) if self.mlp_activation == "gate" else (z * g)
         else:
             activated = z.activate(self.mlp_activation)
 
